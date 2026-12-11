@@ -536,3 +536,76 @@ function terminalText(sink: ReturnType<typeof createSink>) {
         .map((event) => String(event.data?.text || ''))
         .join('\n')
 }
+
+test('a long blocking tool call does not trip the ACP stall watchdog', async () => {
+    const sink = createSink()
+    const runtime = new AcpProcessRuntime(
+        { ...driver(), config: { stallTimeoutMs: 100 } } as any,
+        sink as any,
+        16 * 1024,
+        10_000
+    )
+    ;(runtime as any).workspace = os.tmpdir()
+    ;(runtime as any).connection = {
+        agent: {
+            async request() {
+                // The agent announces the tool call, then stays silent for far
+                // longer than the stall window while it actually runs.
+                ;(runtime as any).sessionUpdate({
+                    update: {
+                        sessionUpdate: 'tool_call',
+                        toolCallId: 'tool-1',
+                        title: 'terminal',
+                        status: 'in_progress'
+                    }
+                })
+                await new Promise((resolve) => setTimeout(resolve, 500))
+                ;(runtime as any).sessionUpdate({
+                    update: {
+                        sessionUpdate: 'tool_call_update',
+                        toolCallId: 'tool-1',
+                        status: 'completed'
+                    }
+                })
+                ;(runtime as any).sessionUpdate({
+                    update: {
+                        sessionUpdate: 'agent_message_chunk',
+                        messageId: 'assistant-1',
+                        content: { type: 'text', text: 'done' }
+                    }
+                })
+                return { stopReason: 'end_turn' }
+            }
+        }
+    }
+
+    await runtime.prompt('run the slow command')
+
+    assert.equal(sink.state, 'completed')
+    assert.equal(sink.error, undefined)
+    assert.equal((runtime as any).activeToolCalls.size, 0)
+})
+
+test('silence without an in-flight tool call still trips the ACP stall watchdog', async () => {
+    const sink = createSink()
+    const runtime = new AcpProcessRuntime(
+        { ...driver(), config: { stallTimeoutMs: 100 } } as any,
+        sink as any,
+        16 * 1024,
+        10_000
+    )
+    ;(runtime as any).workspace = os.tmpdir()
+    ;(runtime as any).connection = {
+        agent: {
+            async request() {
+                await new Promise((resolve) => setTimeout(resolve, 500))
+                return { stopReason: 'end_turn' }
+            }
+        }
+    }
+
+    await runtime.prompt('do nothing')
+
+    assert.equal(sink.state, 'failed')
+    assert.match(String(sink.error), /stalled: no protocol progress/)
+})
