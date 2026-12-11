@@ -68,6 +68,8 @@ export class AcpProcessRuntime {
     private resumeMethod?: 'resume' | 'load'
     private suspended = false
     private lastActivityAt = Date.now()
+    /** Tool calls the agent has announced but not yet reported as finished. */
+    private readonly activeToolCalls = new Set<string>()
     private restoring = false
     private disposal?: Promise<void>
 
@@ -329,6 +331,7 @@ export class AcpProcessRuntime {
         if (this.prompting) throw new Error('ACP session is already processing a prompt')
         const sessionId = this.requireSessionId()
         this.prompting = true
+        this.activeToolCalls.clear()
         this.promptOutput = ''
         this.sink.clearPending()
         this.sink.setState('running')
@@ -384,11 +387,17 @@ export class AcpProcessRuntime {
         const deadline = new Promise<never>((_, reject) => {
             timer = setInterval(() => {
                 const now = Date.now()
-                if (!this.pending && !this.pendingInput) {
-                    elapsed += now - previous
-                    if (elapsed >= this.promptTimeoutMs) reject(new PromptTimeoutError('ACP task deadline exceeded'))
-                    else if (stall > 0 && now - this.lastActivityAt >= stall) reject(new PromptTimeoutError('ACP stalled: no protocol progress'))
-                } else this.lastActivityAt = now
+                // A blocking tool call emits one `tool_call` and then stays silent
+                // until `tool_call_update`. That silence is expected work, not a
+                // stalled agent, so it pauses the stall clock the same way a
+                // pending permission request does -- while the absolute task
+                // deadline keeps running so a hung turn still ends.
+                const waiting = Boolean(this.pending ?? this.pendingInput) || this.activeToolCalls.size > 0
+                elapsed += now - previous
+                if (elapsed >= this.promptTimeoutMs) reject(new PromptTimeoutError('ACP task deadline exceeded'))
+                else if (!waiting && stall > 0 && now - this.lastActivityAt >= stall)
+                    reject(new PromptTimeoutError('ACP stalled: no protocol progress'))
+                if (waiting) this.lastActivityAt = now
                 previous = now
             }, 250)
             timer.unref?.()
@@ -719,6 +728,7 @@ export class AcpProcessRuntime {
                 this.sink.emit('thought_chunk', update)
                 break
             case 'tool_call':
+                this.activeToolCalls.add(String(update.toolCallId))
                 this.captureToolArtifacts(
                     String(update.toolCallId),
                     update.content,
@@ -733,6 +743,8 @@ export class AcpProcessRuntime {
                 }
                 break
             case 'tool_call_update':
+                if (update.status === 'completed' || update.status === 'failed')
+                    this.activeToolCalls.delete(String(update.toolCallId))
                 this.captureToolArtifacts(
                     String(update.toolCallId),
                     update.content,
